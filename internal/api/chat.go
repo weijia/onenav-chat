@@ -1,0 +1,333 @@
+package api
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/weijia/onenav-chat/internal/auth"
+	"github.com/weijia/onenav-chat/internal/store"
+)
+
+var errInvalidCursor = errors.New("api: invalid cursor")
+
+// ---------- JSON 形状 ----------
+
+type senderJSON struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+
+type messageJSON struct {
+	ID          string     `json:"id"`
+	RoomID      string     `json:"roomId"`
+	Sender      senderJSON `json:"sender"`
+	Content     string     `json:"content"`
+	MessageType string     `json:"messageType"`
+	MediaURL    *string    `json:"mediaUrl"`
+	CreatedAt   string     `json:"createdAt"`
+}
+
+type roomJSON struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	InviteCode    string `json:"inviteCode,omitempty"`
+	CreatedAt     string `json:"createdAt"`
+	LastMessageAt string `json:"lastMessageAt,omitempty"`
+	IsActive      bool   `json:"isActive"`
+	Status        string `json:"status"`
+}
+
+func toMessageJSON(m store.Message) messageJSON {
+	var media *string
+	if m.MediaURL != "" {
+		u := m.MediaURL
+		media = &u
+	}
+	return messageJSON{
+		ID:          m.ID,
+		RoomID:      m.RoomID,
+		Sender:      senderJSON{ID: m.SenderID, Name: m.SenderName, Kind: m.SenderKind},
+		Content:     m.Content,
+		MessageType: m.MessageType,
+		MediaURL:    media,
+		CreatedAt:   store.FormatTime(m.CreatedAt),
+	}
+}
+
+func toRoomJSON(r store.Room) roomJSON {
+	out := roomJSON{
+		ID:        r.ID,
+		Name:      r.Name,
+		CreatedAt: store.FormatTime(r.CreatedAt),
+		IsActive:  r.IsActive,
+		Status:    r.Status,
+	}
+	if r.LastMessageAt.IsZero() == false {
+		out.LastMessageAt = store.FormatTime(r.LastMessageAt)
+	}
+	return out
+}
+
+// ---------- /api/v1/me ----------
+
+func (a *API) handleMe(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	if claims.Kind == "guest" {
+		writeData(w, http.StatusOK, map[string]any{
+			"kind":          "guest",
+			"visitorId":     claims.Sub,
+			"roomId":        claims.RoomID,
+			"participantId": claims.ParticipantID,
+			"nickname":      claims.Nickname,
+		})
+		return
+	}
+	user, err := a.Store.FindUserByID(r.Context(), claims.Sub)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "用户不存在")
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"kind":     "user",
+		"id":       user.ID,
+		"username": user.Username,
+	})
+}
+
+// ---------- /api/v1/rooms ----------
+
+func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			limit = clamp(n, 1, 100)
+		}
+	}
+
+	if claims.Kind == "guest" {
+		room, err := a.Store.FindRoom(r.Context(), claims.RoomID)
+		if err != nil || !room.IsActive {
+			writeData(w, http.StatusOK, []roomJSON{})
+			return
+		}
+		item := toRoomJSON(room)
+		item.InviteCode = room.InviteCode
+		writeData(w, http.StatusOK, []roomJSON{item})
+		return
+	}
+
+	rooms, err := a.Store.ListRoomsForUser(r.Context(), claims.Sub, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询房间失败")
+		return
+	}
+	out := make([]roomJSON, 0, len(rooms))
+	for _, room := range rooms {
+		item := toRoomJSON(room)
+		item.InviteCode = room.InviteCode
+		out = append(out, item)
+	}
+	writeData(w, http.StatusOK, out)
+}
+
+// ---------- /api/v1/rooms/{roomId}/messages ----------
+
+func (a *API) handleListMessages(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	roomID := r.PathValue("roomId")
+	if _, ok := a.memberParticipant(r, claims, roomID); !ok {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
+		return
+	}
+	if !claims.HasScope("chat.read") {
+		writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "缺少 chat.read")
+		return
+	}
+
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			limit = clamp(n, 1, 100)
+		}
+	}
+
+	q := store.MessageQuery{RoomID: roomID, Limit: limit}
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		cur, err := decodeCursor(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "after 游标格式错误")
+			return
+		}
+		q.After = cur
+	}
+
+	msgs, hasMore, err := a.Store.ListMessages(r.Context(), q)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询消息失败")
+		return
+	}
+	out := make([]messageJSON, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, toMessageJSON(m))
+	}
+	var next string
+	if len(msgs) > 0 {
+		next = encodeCursor(msgs[len(msgs)-1])
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"messages":   out,
+		"nextCursor": next,
+		"hasMore":    hasMore,
+	})
+}
+
+func (a *API) handlePostMessage(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	roomID := r.PathValue("roomId")
+	p, ok := a.memberParticipant(r, claims, roomID)
+	if !ok {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
+		return
+	}
+	if !claims.HasScope("chat.write") {
+		writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "缺少 chat.write")
+		return
+	}
+
+	if !a.ensureRoomActive(w, r, roomID) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var body struct {
+		Content     string `json:"content"`
+		MessageType string `json:"messageType"`
+		Type        string `json:"message_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "请求体不是合法 JSON")
+		return
+	}
+	kind := body.MessageType
+	if kind == "" {
+		kind = body.Type
+	}
+	if kind != "" && kind != "text" {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "当前只支持 text 消息")
+		return
+	}
+	content := strings.TrimSpace(body.Content)
+	if content == "" || len([]rune(content)) > 4000 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "消息内容需为 1–4000 字符")
+		return
+	}
+
+	msg, err := a.Store.InsertMessage(r.Context(), roomID, p.ID, content, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "写入消息失败")
+		return
+	}
+	writeData(w, http.StatusOK, toMessageJSON(msg))
+}
+
+// ensureRoomActive 确认房间存在且启用；不存在时直接写 404。
+func (a *API) ensureRoomActive(w http.ResponseWriter, r *http.Request, roomID string) bool {
+	room, err := a.Store.FindRoom(r.Context(), roomID)
+	if err != nil || !room.IsActive {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "房间不存在")
+		return false
+	}
+	return true
+}
+
+// ---------- 撤回 ----------
+
+func (a *API) handleDeleteMessage(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	roomID := r.PathValue("roomId")
+	messageID := r.PathValue("messageId")
+	p, ok := a.memberParticipant(r, claims, roomID)
+	if !ok {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
+		return
+	}
+	msg, err := a.Store.FindMessage(r.Context(), messageID)
+	if err != nil || msg.RoomID != roomID {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "消息不存在")
+		return
+	}
+	if msg.SenderID != p.ID {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "只能撤回自己发的消息")
+		return
+	}
+	if err := a.Store.SoftDeleteMessage(r.Context(), roomID, p.ID, messageID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "撤回失败")
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{"ok": true, "messageId": messageID})
+}
+
+// ---------- 锁房 ----------
+
+func (a *API) handleSetLock(locked bool) authHandler {
+	return func(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+		roomID := r.PathValue("roomId")
+		if claims.Kind != "user" {
+			writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "访客不能锁定房间")
+			return
+		}
+		if _, ok := a.memberParticipant(r, claims, roomID); !ok {
+			writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
+			return
+		}
+		room, err := a.Store.FindRoom(r.Context(), roomID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "房间不存在")
+			return
+		}
+		status := "active"
+		if locked {
+			status = "locked"
+		}
+		if err := a.Store.SetRoomStatus(r.Context(), roomID, status); err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "更新锁房状态失败")
+			return
+		}
+		room.Status = status
+		writeData(w, http.StatusOK, toRoomJSON(room))
+	}
+}
+
+// ---------- 游标 ----------
+
+func encodeCursor(m store.Message) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(store.FormatTime(m.CreatedAt) + "|" + m.ID))
+}
+
+func decodeCursor(raw string) (*store.Cursor, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		// 兼容未编码的明文游标，便于手工调试
+		decoded = []byte(raw)
+	}
+	parts := strings.SplitN(string(decoded), "|", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return nil, errInvalidCursor
+	}
+	if _, err := time.Parse(store.TimeLayout, parts[0]); err != nil {
+		return nil, errInvalidCursor
+	}
+	return &store.Cursor{CreatedAt: parts[0], ID: parts[1]}, nil
+}
+
+func clamp(v, min, max int) int {
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}

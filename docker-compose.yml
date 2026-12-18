@@ -1,0 +1,18 @@
+services:
+  onenav-chat:
+    build: .
+    image: ghcr.io/weijia/onenav-chat:latest
+    container_name: onenav-chat
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      OAUTH_JWT_SECRET: ${OAUTH_JWT_SECRET:?需要在 .env 里设置 OAUTH_JWT_SECRET}
+      OAUTH_ISSUER: ${OAUTH_ISSUER:-http://localhost:8080}
+      OAUTH_BASE_URL: ${OAUTH_BASE_URL:-http://localhost:8080}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:4173,http://localhost:8080}
+      DB_PATH: /data/onenav-chat.db
+      SEED_ROOM_NAME: ${SEED_ROOM_NAME:-山间小路}
+      SEED_INVITE_CODE: ${SEED_INVITE_CODE:-bsp6vhdg}
+    volumes:
+      - ./data:/data
