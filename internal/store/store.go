@@ -21,6 +21,12 @@ const TimeLayout = "2006-01-02T15:04:05.000Z"
 // FormatTime 把时间格式化成库内格式。
 func FormatTime(t time.Time) string { return t.UTC().Format(TimeLayout) }
 
+// FormatTimeRFC 是给对外接口（导出、PostgREST 兼容层）用的标准 RFC3339 毫秒格式。
+// 库内 TimeLayout 分钟位不补零，Python 的 fromisoformat 会解析失败，所以对外要换一种写法。
+func FormatTimeRFC(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
 // ParseTime 解析库内时间；空串返回零值。
 func ParseTime(s string) time.Time {
 	if s == "" {
@@ -668,18 +674,28 @@ func (s *Store) ListMessages(ctx context.Context, q MessageQuery) ([]Message, bo
 
 // InsertMessage 写入一条文本消息并更新房间时间。
 func (s *Store) InsertMessage(ctx context.Context, roomID, senderID, content string, at time.Time) (Message, error) {
+	return s.InsertMessageWithMedia(ctx, roomID, senderID, content, "text", "", at)
+}
+
+// InsertMessageWithMedia 写入一条消息（文本 / 图片 / 视频 / 语音）。
+// mediaURL 存的是站内相对路径（/media/<roomId>/<file>），换域名/端口不影响已有记录。
+func (s *Store) InsertMessageWithMedia(ctx context.Context, roomID, senderID, content, messageType, mediaURL string, at time.Time) (Message, error) {
+	if messageType == "" {
+		messageType = "text"
+	}
 	m := Message{
 		ID:          NewID(),
 		RoomID:      roomID,
 		SenderID:    senderID,
 		Content:     content,
-		MessageType: "text",
+		MessageType: messageType,
+		MediaURL:    mediaURL,
 		CreatedAt:   at.UTC().Truncate(time.Millisecond),
 	}
 	if _, err := s.db.ExecContext(ctx,
-		`insert into messages (id, chat_room_id, sender_id, content, message_type, created_at)
-		 values (?, ?, ?, ?, 'text', ?)`,
-		m.ID, m.RoomID, m.SenderID, m.Content, FormatTime(m.CreatedAt)); err != nil {
+		`insert into messages (id, chat_room_id, sender_id, content, message_type, media_url, created_at)
+		 values (?, ?, ?, ?, ?, nullif(?, ''), ?)`,
+		m.ID, m.RoomID, m.SenderID, m.Content, m.MessageType, m.MediaURL, FormatTime(m.CreatedAt)); err != nil {
 		return Message{}, err
 	}
 	if err := s.SetLastMessageAt(ctx, roomID, m.CreatedAt); err != nil {
@@ -741,4 +757,74 @@ func (s *Store) FindMessage(ctx context.Context, id string) (Message, error) {
 	}
 	m.CreatedAt = ParseTime(created)
 	return m, nil
+}
+
+const messageCols = `select m.id, m.chat_room_id, m.sender_id, coalesce(p.user_id, ''), p.guest_name,
+	m.content, m.message_type, coalesce(m.media_url, ''), m.created_at
+	from messages m left join chat_participants p on p.id = m.sender_id`
+
+// ListMessagesDescBefore 按 created_at 倒序取消息（before 为空则不限上界）。
+// 对外的 PostgREST 兼容层按「last.created_at 作为下一次 lt 上界」翻页，所以要严格 lt。
+func (s *Store) ListMessagesDescBefore(ctx context.Context, roomID string, before *time.Time, limit int) ([]Message, error) {
+	q := messageCols + ` where m.chat_room_id = ? and m.deleted_at is null`
+	args := []any{roomID}
+	if before != nil {
+		q += ` and m.created_at < ?`
+		args = append(args, FormatTime(*before))
+	}
+	q += ` order by m.created_at desc, m.id desc limit ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// ListMessagesAscRange 升序取区间内的消息（from/to 为空则不限），供导出使用。
+func (s *Store) ListMessagesAscRange(ctx context.Context, roomID string, from, to *time.Time, limit int) ([]Message, error) {
+	q := messageCols + ` where m.chat_room_id = ? and m.deleted_at is null`
+	args := []any{roomID}
+	if from != nil {
+		q += ` and m.created_at >= ?`
+		args = append(args, FormatTime(*from))
+	}
+	if to != nil {
+		q += ` and m.created_at <= ?`
+		args = append(args, FormatTime(*to))
+	}
+	q += ` order by m.created_at asc, m.id asc limit ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func scanMessages(rows *sql.Rows) ([]Message, error) {
+	out := make([]Message, 0, 256)
+	for rows.Next() {
+		var (
+			m       Message
+			userID  string
+			guest   string
+			created string
+		)
+		if err := rows.Scan(&m.ID, &m.RoomID, &m.SenderID, &userID, &guest,
+			&m.Content, &m.MessageType, &m.MediaURL, &created); err != nil {
+			return nil, err
+		}
+		m.SenderName = StripGuestPrefix(guest)
+		if userID != "" {
+			m.SenderKind = "user"
+		} else {
+			m.SenderKind = "guest"
+		}
+		m.CreatedAt = ParseTime(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }

@@ -33,6 +33,10 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0o755); err != nil && filepath.Dir(cfg.DBPath) != "." {
 		log.Fatalf("创建数据目录失败: %v", err)
 	}
+	// 媒体目录（图片/视频/语音）跟 DB 放在同一卷里，首次启动自动创建
+	if err := os.MkdirAll(cfg.MediaDir, 0o755); err != nil {
+		log.Fatalf("创建媒体目录失败: %v", err)
+	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		log.Fatalf("打开数据库失败: %v", err)
@@ -48,9 +52,10 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           logRequests(handler),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		// 上传 80MB 视频需要比普通 JSON 请求长得多的超时
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  90 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

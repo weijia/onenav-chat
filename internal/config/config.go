@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,14 @@ type Config struct {
 	// WebRoot 非空时，服务同时托管该目录下的静态网页（OneNav 构建产物），
 	// 未命中的页面路径回退到 index.html；/api、/oauth、/.well-known 仍走接口。
 	WebRoot string
+
+	// MediaDir 是图片/视频/语音的落盘目录，默认放在 DB 同级的 media/ 下，
+	// 这样 /data 卷整体持久化时媒体文件跟着走。
+	MediaDir string
+
+	// ExportToken 非空时，/rest/v1 兼容层要求 apikey 或 Bearer 等于它；
+	// 留空则只凭房间 id 可读（与 Supabase anon 的公开程度一致）。
+	ExportToken string
 
 	CodeTTL        time.Duration
 	AccessTTL      time.Duration
@@ -51,6 +60,13 @@ func Load() (*Config, error) {
 		SeedAdminUser:  env("SEED_ADMIN_USER", ""),
 		SeedAdminPass:  env("SEED_ADMIN_PASSWORD", ""),
 		WebRoot:        env("WEB_ROOT", ""),
+		ExportToken:    env("EXPORT_TOKEN", ""),
+	}
+
+	if dir := env("MEDIA_DIR", ""); dir != "" {
+		c.MediaDir = dir
+	} else {
+		c.MediaDir = filepath.Join(filepath.Dir(c.DBPath), "media")
 	}
 
 	secret := os.Getenv("OAUTH_JWT_SECRET")

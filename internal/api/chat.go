@@ -44,10 +44,10 @@ type roomJSON struct {
 	Status        string `json:"status"`
 }
 
-func toMessageJSON(m store.Message) messageJSON {
+func toMessageJSON(r *http.Request, a *API, m store.Message) messageJSON {
 	var media *string
 	if m.MediaURL != "" {
-		u := m.MediaURL
+		u := a.absoluteMediaURL(r, m.MediaURL)
 		media = &u
 	}
 	return messageJSON{
@@ -238,7 +238,7 @@ func (a *API) handleListMessages(w http.ResponseWriter, r *http.Request, claims 
 	}
 	out := make([]messageJSON, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, toMessageJSON(m))
+		out = append(out, toMessageJSON(r, a, m))
 	}
 	var next string
 	if len(msgs) > 0 {
@@ -272,6 +272,8 @@ func (a *API) handlePostMessage(w http.ResponseWriter, r *http.Request, claims a
 		Content     string `json:"content"`
 		MessageType string `json:"messageType"`
 		Type        string `json:"message_type"`
+		MediaURL    string `json:"mediaUrl"`
+		MediaURLAlt string `json:"media_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "请求体不是合法 JSON")
@@ -281,22 +283,45 @@ func (a *API) handlePostMessage(w http.ResponseWriter, r *http.Request, claims a
 	if kind == "" {
 		kind = body.Type
 	}
-	if kind != "" && kind != "text" {
-		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "当前只支持 text 消息")
+	if kind == "" {
+		kind = "text"
+	}
+	if kind != "text" && kind != "image" && kind != "video" && kind != "audio" {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "messageType 只能是 text / image / video / audio")
 		return
 	}
 	content := strings.TrimSpace(body.Content)
-	if content == "" || len([]rune(content)) > 4000 {
-		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "消息内容需为 1–4000 字符")
-		return
+	mediaURL := strings.TrimSpace(body.MediaURL)
+	if mediaURL == "" {
+		mediaURL = strings.TrimSpace(body.MediaURLAlt)
+	}
+	if kind == "text" {
+		if content == "" || len([]rune(content)) > 4000 {
+			writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "消息内容需为 1–4000 字符")
+			return
+		}
+	} else {
+		if mediaURL == "" {
+			writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "媒体消息必须带 mediaUrl（先调 POST /api/v1/rooms/{id}/media 上传）")
+			return
+		}
+		if !a.validMediaRef(roomID, mediaURL) {
+			writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "mediaUrl 不属于这个房间，或文件不存在")
+			return
+		}
+		mediaURL, _ = a.normalizeMediaRef(roomID, mediaURL)
+		if len([]rune(content)) > 2000 {
+			writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "图片/视频说明最多 2000 字")
+			return
+		}
 	}
 
-	msg, err := a.Store.InsertMessage(r.Context(), roomID, p.ID, content, time.Now())
+	msg, err := a.Store.InsertMessageWithMedia(r.Context(), roomID, p.ID, content, kind, mediaURL, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "写入消息失败")
 		return
 	}
-	writeData(w, http.StatusOK, toMessageJSON(msg))
+	writeData(w, http.StatusOK, toMessageJSON(r, a, msg))
 }
 
 // ensureRoomActive 确认房间存在且启用；不存在时直接写 404。

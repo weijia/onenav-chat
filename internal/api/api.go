@@ -16,15 +16,22 @@ import (
 
 // API 是 HTTP 处理器集合。
 type API struct {
-	Store   *store.Store
-	Cfg     *config.Config
-	limiter *limiter
-	mux     *http.ServeMux
+	Store         *store.Store
+	Cfg           *config.Config
+	limiter       *limiter
+	compatLimiter *limiter
+	mux           *http.ServeMux
 }
 
 // New 构造 API 并注册路由。
 func New(st *store.Store, cfg *config.Config) *API {
-	a := &API{Store: st, Cfg: cfg, limiter: newLimiter(), mux: http.NewServeMux()}
+	a := &API{
+		Store:         st,
+		Cfg:           cfg,
+		limiter:       newLimiter(10),
+		compatLimiter: newLimiter(120),
+		mux:           http.NewServeMux(),
+	}
 	a.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -41,6 +48,14 @@ func New(st *store.Store, cfg *config.Config) *API {
 	a.mux.HandleFunc("POST /api/v1/rooms", a.handleCreateRoomPublic)
 	a.mux.HandleFunc("GET /api/v1/rooms/{roomId}/messages", a.requireAuth(a.handleListMessages))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/messages", a.requireAuth(a.handlePostMessage))
+	// 图片 / 视频 / 语音上传，以及导出聊天记录（HTML / JSON）
+	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/media", a.requireAuth(a.handleUploadMedia))
+	a.mux.HandleFunc("GET /api/v1/rooms/{roomId}/export", a.requireAuth(a.handleExportRoom))
+	// 媒体静态下发：不鉴权（python 导出脚本是裸 GET），靠不可猜的 uuid 文件名
+	a.mux.HandleFunc("/media/", a.handleServeMedia)
+	// PostgREST 兼容层，给现成的 python 导出脚本直接用
+	a.mux.HandleFunc("POST /rest/v1/rpc/join_room_by_code", a.handleCompatJoinRoom)
+	a.mux.HandleFunc("GET /rest/v1/messages", a.handleCompatMessages)
 	a.mux.HandleFunc("DELETE /api/v1/rooms/{roomId}/messages/{messageId}", a.requireAuth(a.handleDeleteMessage))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/lock", a.requireAuth(a.handleSetLock(true)))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/unlock", a.requireAuth(a.handleSetLock(false)))
@@ -57,8 +72,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if a.originAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, apikey, Prefer")
+			w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 	}
@@ -176,8 +192,11 @@ type counter struct {
 	start time.Time
 }
 
-func newLimiter() *limiter {
-	return &limiter{window: time.Minute, max: 10, counters: make(map[string]*counter)}
+func newLimiter(max int) *limiter {
+	if max <= 0 {
+		max = 10
+	}
+	return &limiter{window: time.Minute, max: max, counters: make(map[string]*counter)}
 }
 
 // Allow 判断某个 key 是否还允许通过。

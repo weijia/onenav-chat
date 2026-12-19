@@ -28,13 +28,14 @@ const (
 )
 
 type testEnv struct {
-	t     *testing.T
-	srv   *httptest.Server
-	st    *store.Store
-	cfg   *config.Config
-	room  store.Room
-	admin store.User
-	pass  string
+	t       *testing.T
+	srv     *httptest.Server
+	st      *store.Store
+	cfg     *config.Config
+	handler *API
+	room    store.Room
+	admin   store.User
+	pass    string
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -57,6 +58,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		AccessTTL:      15 * time.Minute,
 		RefreshTTL:     24 * time.Hour,
 		GuestAccessTTL: 12 * time.Hour,
+		MediaDir:       filepath.Join(t.TempDir(), "media"),
 	}
 	ctx := context.Background()
 	if err := st.UpsertClient(ctx, store.OAuthClient{ClientID: testClientID, Name: "test", IsPublic: true}, cfg.RedirectURIs); err != nil {
@@ -83,7 +85,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	handler.limiter = &limiter{window: time.Minute, max: 1000, counters: map[string]*counter{}}
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, room: room, admin: admin, pass: pass}
+	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, handler: handler, room: room, admin: admin, pass: pass}
 }
 
 // do 发请求并返回状态码与响应体（不跟随重定向）。
@@ -532,7 +534,6 @@ func TestAuthorizationCodeGuards(t *testing.T) {
 		t.Fatalf("missing pkce location = %s", loc)
 	}
 }
-
 
 func TestCreateRoomAnonymous(t *testing.T) {
 	e := newTestEnv(t)
