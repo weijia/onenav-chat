@@ -85,6 +85,29 @@ docker run -d --name onenav-chat \
 docker compose up -d
 ```
 
+### 同时托管网页（一个容器 = 后端 + 前端页面）
+
+设置 `WEB_ROOT` 指向 OneNav 的构建产物目录（`onenav` 仓库执行 `npm run build` 后的 `dist/`），
+同一个进程就会把静态页面挂在根路径，接口仍走 `/api/v1`、`/oauth/*`、`/.well-known/*`：
+
+```bash
+docker run -d --name onenav-chat \
+  -p 8080:8080 \
+  -e OAUTH_JWT_SECRET="$(openssl rand -base64 48)" \
+  -e OAUTH_ISSUER="https://chat.example.com" \
+  -e OAUTH_REDIRECT_URIS="https://chat.example.com/apps/chat/index.html" \
+  -e ALLOWED_ORIGINS="https://chat.example.com" \
+  -e WEB_ROOT=/web \
+  -v "$PWD/data:/data" \
+  -v "$PWD/onenav-dist:/web:ro" \
+  ghcr.io/weijia/onenav-chat:latest
+```
+
+托管规则：命中真实文件直接返回（`/assets/*` 带内容哈希，给一年 immutable 缓存）；
+目录请求回目录里的 `index.html`；其余页面路径回退到根 `index.html`（单页应用路由）；
+`/api/`、`/oauth/`、`/.well-known/` 未命中一律 404，不会把接口错误伪装成网页。
+不设 `WEB_ROOT` 就是纯接口后端，行为与之前一致。
+
 ## 发布
 
 - 打 tag：`git tag v1.0.0 && git push origin v1.0.0`

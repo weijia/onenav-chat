@@ -42,6 +42,10 @@ func New(st *store.Store, cfg *config.Config) *API {
 	a.mux.HandleFunc("DELETE /api/v1/rooms/{roomId}/messages/{messageId}", a.requireAuth(a.handleDeleteMessage))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/lock", a.requireAuth(a.handleSetLock(true)))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/unlock", a.requireAuth(a.handleSetLock(false)))
+	// 配了 WEB_ROOT 时，同一个进程同时托管前端页面（OneNav 构建产物）
+	if cfg.WebRoot != "" {
+		a.mux.Handle("/", a.handleStatic())
+	}
 	return a
 }
 

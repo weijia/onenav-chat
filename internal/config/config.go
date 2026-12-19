@@ -22,6 +22,10 @@ type Config struct {
 	RedirectURIs []string
 	ClientName   string
 
+	// WebRoot 非空时，服务同时托管该目录下的静态网页（OneNav 构建产物），
+	// 未命中的页面路径回退到 index.html；/api、/oauth、/.well-known 仍走接口。
+	WebRoot string
+
 	CodeTTL        time.Duration
 	AccessTTL      time.Duration
 	RefreshTTL     time.Duration
@@ -46,6 +50,7 @@ func Load() (*Config, error) {
 		SeedInviteCode: env("SEED_INVITE_CODE", "bsp6vhdg"),
 		SeedAdminUser:  env("SEED_ADMIN_USER", ""),
 		SeedAdminPass:  env("SEED_ADMIN_PASSWORD", ""),
+		WebRoot:        env("WEB_ROOT", ""),
 	}
 
 	secret := os.Getenv("OAUTH_JWT_SECRET")
