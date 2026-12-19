@@ -532,3 +532,33 @@ func TestAuthorizationCodeGuards(t *testing.T) {
 		t.Fatalf("missing pkce location = %s", loc)
 	}
 }
+
+
+func TestCreateRoomAnonymous(t *testing.T) {
+	e := newTestEnv(t)
+
+	status, raw := e.postJSON("/api/v1/rooms", map[string]string{"name": "匿名小院"}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create room status = %d body = %s", status, raw)
+	}
+	var room struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		InviteCode string `json:"inviteCode"`
+		Status     string `json:"status"`
+	}
+	decodeEnvelope(t, raw, &room)
+	if room.ID == "" || room.InviteCode == "" || room.Name != "匿名小院" || room.Status != "active" {
+		t.Fatalf("unexpected room = %+v", room)
+	}
+
+	// 新房间必须能被匿名访客凭邀请码直接进入（不需要账号）
+	if code, body := e.joinGuest(room.InviteCode, "匿名访客", "visitor-anon-1"); code != http.StatusOK {
+		t.Fatalf("join new room status = %d body = %v", code, body)
+	}
+
+	// 空房间名要被拒
+	if code, _ := e.postJSON("/api/v1/rooms", map[string]string{"name": "   "}, ""); code != http.StatusBadRequest {
+		t.Fatalf("blank name status = %d, want 400", code)
+	}
+}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -100,6 +101,71 @@ func (a *API) handleMe(w http.ResponseWriter, r *http.Request, claims auth.Claim
 }
 
 // ---------- /api/v1/rooms ----------
+
+// handleCreateRoomPublic 匿名创建房间：不需要登录，只要一个房间名。
+// 返回房间信息（含随机邀请码），创建者与任何人随后都能凭邀请码以访客身份进房。
+// 用 IP 限流，防止被刷房。
+func (a *API) handleCreateRoomPublic(w http.ResponseWriter, r *http.Request) {
+	if !a.limiter.Allow("create-room|" + clientIP(r)) {
+		writeErr(w, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED", "创建太频繁，请稍后再试")
+		return
+	}
+
+	var req struct {
+		Name string `json:"name"`
+	}
+	body := http.MaxBytesReader(w, r.Body, 1<<12)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "请求体不是合法 JSON")
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if runes := []rune(name); len(runes) == 0 || len(runes) > 40 {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "房间名长度需在 1-40 字之间")
+		return
+	}
+
+	for attempt := 0; attempt < 6; attempt++ {
+		room := store.Room{
+			ID:         store.NewID(),
+			Name:       name,
+			InviteCode: newInviteCode(),
+			IsActive:   true,
+			Status:     "active",
+			CreatedAt:  time.Now().UTC(),
+		}
+		err := a.Store.CreateRoom(r.Context(), room)
+		if err == nil {
+			out := toRoomJSON(room)
+			out.InviteCode = room.InviteCode
+			writeData(w, http.StatusCreated, out)
+			return
+		}
+		if !isUniqueViolation(err) {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "创建房间失败")
+			return
+		}
+	}
+	writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "创建房间失败，请重试")
+}
+
+var inviteCodeCharset = []byte("abcdefghijkmnpqrstuvwxyz23456789") // 去掉易混的 0/o/1/l
+
+func newInviteCode() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		panic("api: crypto/rand 不可用: " + err.Error())
+	}
+	for i := range buf {
+		buf[i] = inviteCodeCharset[int(buf[i])%len(inviteCodeCharset)]
+	}
+	return string(buf)
+}
+
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(strings.ToUpper(err.Error()), "UNIQUE")
+}
 
 func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
 	limit := 50

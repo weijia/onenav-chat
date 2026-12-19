@@ -37,6 +37,8 @@ func New(st *store.Store, cfg *config.Config) *API {
 
 	a.mux.HandleFunc("GET /api/v1/me", a.requireAuth(a.handleMe))
 	a.mux.HandleFunc("GET /api/v1/rooms", a.requireAuth(a.handleListRooms))
+	// 匿名建房：不要求登录，只用一个房间名换一个随机邀请码
+	a.mux.HandleFunc("POST /api/v1/rooms", a.handleCreateRoomPublic)
 	a.mux.HandleFunc("GET /api/v1/rooms/{roomId}/messages", a.requireAuth(a.handleListMessages))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/messages", a.requireAuth(a.handlePostMessage))
 	a.mux.HandleFunc("DELETE /api/v1/rooms/{roomId}/messages/{messageId}", a.requireAuth(a.handleDeleteMessage))
