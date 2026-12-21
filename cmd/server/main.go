@@ -111,6 +111,22 @@ func seed(ctx context.Context, st *store.Store, cfg *config.Config) error {
 		creator = user.ID
 	}
 
+	// ADMIN_USERS 名单里的账号统一标成管理员（幂等，每次启动都对齐一次）
+	admins := cfg.AdminUsers
+	if cfg.SeedAdminUser != "" {
+		admins = append(admins, cfg.SeedAdminUser)
+	}
+	for _, name := range admins {
+		if err := st.SetUserRole(ctx, name, store.RoleAdmin); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				log.Printf("跳过管理员 %s：账号不存在", name)
+				continue
+			}
+			return err
+		}
+		log.Printf("管理员已就绪：%s", name)
+	}
+
 	if _, err := st.FindRoomByInvite(ctx, cfg.SeedInviteCode); errors.Is(err, store.ErrNotFound) {
 		room := store.Room{
 			ID:         store.NewID(),

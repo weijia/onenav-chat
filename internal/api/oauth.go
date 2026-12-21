@@ -354,6 +354,7 @@ func (a *API) handleUserInfo(w http.ResponseWriter, r *http.Request, claims auth
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sub":        user.ID,
 		"username":   user.Username,
+		"role":       user.Role,
 		"created_at": store.FormatTime(user.CreatedAt),
 	})
 }

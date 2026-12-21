@@ -97,6 +97,8 @@ func (a *API) handleMe(w http.ResponseWriter, r *http.Request, claims auth.Claim
 		"kind":     "user",
 		"id":       user.ID,
 		"username": user.Username,
+		"role":     user.Role,
+		"isAdmin":  user.IsAdmin(),
 	})
 }
 
@@ -187,6 +189,23 @@ func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims aut
 		return
 	}
 
+	// 管理员看全部房间，普通用户只看自己参与过的
+	if a.isAdmin(r, claims) {
+		rooms, err := a.Store.ListAllRooms(r.Context(), limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询房间失败")
+			return
+		}
+		out := make([]roomJSON, 0, len(rooms))
+		for _, room := range rooms {
+			item := toRoomJSON(room)
+			item.InviteCode = room.InviteCode
+			out = append(out, item)
+		}
+		writeData(w, http.StatusOK, out)
+		return
+	}
+
 	rooms, err := a.Store.ListRoomsForUser(r.Context(), claims.Sub, limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询房间失败")
@@ -205,7 +224,7 @@ func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims aut
 
 func (a *API) handleListMessages(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
 	roomID := r.PathValue("roomId")
-	if _, ok := a.memberParticipant(r, claims, roomID); !ok {
+	if _, ok := a.memberParticipant(r, claims, roomID); !ok && !a.isAdmin(r, claims) {
 		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
 		return
 	}
@@ -253,7 +272,8 @@ func (a *API) handleListMessages(w http.ResponseWriter, r *http.Request, claims 
 
 func (a *API) handlePostMessage(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
 	roomID := r.PathValue("roomId")
-	p, ok := a.memberParticipant(r, claims, roomID)
+	// 管理员能在任意房间发言（缺参与者记录时自动补一条）
+	p, ok := a.roomParticipant(r, claims, roomID)
 	if !ok {
 		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
 		return
@@ -339,7 +359,7 @@ func (a *API) ensureRoomActive(w http.ResponseWriter, r *http.Request, roomID st
 func (a *API) handleDeleteMessage(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
 	roomID := r.PathValue("roomId")
 	messageID := r.PathValue("messageId")
-	p, ok := a.memberParticipant(r, claims, roomID)
+	p, ok := a.roomParticipant(r, claims, roomID)
 	if !ok {
 		writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
 		return
@@ -369,7 +389,7 @@ func (a *API) handleSetLock(locked bool) authHandler {
 			writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "访客不能锁定房间")
 			return
 		}
-		if _, ok := a.memberParticipant(r, claims, roomID); !ok {
+		if _, ok := a.memberParticipant(r, claims, roomID); !ok && !a.isAdmin(r, claims) {
 			writeErr(w, http.StatusForbidden, "NOT_ROOM_MEMBER", "你不在这个房间里")
 			return
 		}

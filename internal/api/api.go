@@ -178,6 +178,41 @@ func (a *API) memberParticipant(r *http.Request, claims auth.Claims, roomID stri
 	return p, true
 }
 
+// currentUser 取 token 对应的注册用户（访客返回 false）。
+func (a *API) currentUser(r *http.Request, claims auth.Claims) (store.User, bool) {
+	if claims.Kind != "user" || claims.Sub == "" {
+		return store.User{}, false
+	}
+	user, err := a.Store.FindUserByID(r.Context(), claims.Sub)
+	if err != nil {
+		return store.User{}, false
+	}
+	return user, true
+}
+
+// isAdmin 判断当前调用者是否为管理员账号（role=admin）。
+func (a *API) isAdmin(r *http.Request, claims auth.Claims) bool {
+	user, ok := a.currentUser(r, claims)
+	return ok && user.IsAdmin()
+}
+
+// roomParticipant 取当前调用者在该房间的参与者记录。
+// 管理员即使没参与过该房间也会自动补一条，从而可以读、可以发言。
+func (a *API) roomParticipant(r *http.Request, claims auth.Claims, roomID string) (store.Participant, bool) {
+	if p, ok := a.memberParticipant(r, claims, roomID); ok {
+		return p, true
+	}
+	user, ok := a.currentUser(r, claims)
+	if !ok || !user.IsAdmin() {
+		return store.Participant{}, false
+	}
+	p, err := a.Store.EnsureUserParticipant(r.Context(), roomID, user.ID, user.Username)
+	if err != nil {
+		return store.Participant{}, false
+	}
+	return p, true
+}
+
 // ---------- 简易限流 ----------
 
 type limiter struct {

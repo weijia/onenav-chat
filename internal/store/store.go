@@ -141,7 +141,34 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// role 列是后加的（admin / user），老库要补一次
+	if err := s.ensureColumn(ctx, "users", "role", `text not null default 'user'`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
+}
+
+// ensureColumn 在缺列时补上。SQLite 的 alter table 不支持 if not exists，只能先查。
+func (s *Store) ensureColumn(ctx context.Context, table, column, decl string) error {
+	rows, err := s.db.QueryContext(ctx, `select name from pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, fmt.Sprintf(`alter table %s add column %s %s`, table, column, decl))
+	return err
 }
 
 // ---------- 模型 ----------
@@ -201,8 +228,18 @@ type User struct {
 	Username     string
 	Email        string
 	PasswordHash string
+	Role         string // admin / user
 	CreatedAt    time.Time
 }
+
+// IsAdmin 判断用户是否是管理员。
+func (u User) IsAdmin() bool { return u.Role == RoleAdmin }
+
+// 用户角色取值。
+const (
+	RoleUser  = "user"
+	RoleAdmin = "admin"
+)
 
 // OAuthClient 是注册的 OAuth 客户端。
 type OAuthClient struct {
@@ -375,33 +412,53 @@ func (s *Store) RevokeAllForSub(ctx context.Context, sub, clientID string) error
 
 // ---------- 用户 ----------
 
-// CreateUser 新建用户。
+// CreateUser 新建用户。Role 为空时落 'user'。
 func (s *Store) CreateUser(ctx context.Context, u User) error {
+	role := u.Role
+	if role == "" {
+		role = RoleUser
+	}
 	_, err := s.db.ExecContext(ctx,
-		`insert into users (id, username, email, password_hash, created_at) values (?, ?, ?, ?, ?)`,
-		u.ID, u.Username, u.Email, u.PasswordHash, FormatTime(u.CreatedAt))
+		`insert into users (id, username, email, password_hash, role, created_at) values (?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.Email, u.PasswordHash, role, FormatTime(u.CreatedAt))
 	return err
+}
+
+// SetUserRole 按用户名改角色；用户不存在时返回 ErrNotFound。
+func (s *Store) SetUserRole(ctx context.Context, username, role string) error {
+	res, err := s.db.ExecContext(ctx, `update users set role = ? where username = ?`, role, username)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // FindUserByEmail 按邮箱取用户。
 func (s *Store) FindUserByEmail(ctx context.Context, email string) (User, error) {
-	return s.findUser(ctx, `select id, username, email, password_hash, created_at from users where email = ?`, email)
+	return s.findUser(ctx, `select id, username, email, password_hash, role, created_at from users where email = ?`, email)
 }
 
 // FindUserByUsername 按用户名取用户。
 func (s *Store) FindUserByUsername(ctx context.Context, username string) (User, error) {
-	return s.findUser(ctx, `select id, username, email, password_hash, created_at from users where username = ?`, username)
+	return s.findUser(ctx, `select id, username, email, password_hash, role, created_at from users where username = ?`, username)
 }
 
 // FindUserByID 按 id 取用户。
 func (s *Store) FindUserByID(ctx context.Context, id string) (User, error) {
-	return s.findUser(ctx, `select id, username, email, password_hash, created_at from users where id = ?`, id)
+	return s.findUser(ctx, `select id, username, email, password_hash, role, created_at from users where id = ?`, id)
 }
 
 func (s *Store) findUser(ctx context.Context, query, arg string) (User, error) {
 	var u User
 	var at string
-	err := s.db.QueryRowContext(ctx, query, arg).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &at)
+	err := s.db.QueryRowContext(ctx, query, arg).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -476,6 +533,37 @@ func (s *Store) ListRoomsForUser(ctx context.Context, userID string, limit int) 
 		 where p.user_id = ? and r.is_active = 1
 		 order by coalesce(r.last_message_at, r.created_at) desc
 		 limit ?`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Room, 0, limit)
+	for rows.Next() {
+		var (
+			r       Room
+			active  int
+			created string
+			lastMsg string
+		)
+		if err := rows.Scan(&r.ID, &r.Name, &r.InviteCode, &active, &r.Status, &r.CreatorID, &created, &lastMsg); err != nil {
+			return nil, err
+		}
+		r.IsActive = active == 1
+		r.CreatedAt = ParseTime(created)
+		r.LastMessageAt = ParseTime(lastMsg)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListAllRooms 列出全部启用房间（管理员视角，不要求参与记录）。
+func (s *Store) ListAllRooms(ctx context.Context, limit int) ([]Room, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`select r.id, r.name, r.invite_code, r.is_active, r.status, coalesce(r.creator_id,''), r.created_at, coalesce(r.last_message_at,'')
+		 from chat_rooms r
+		 where r.is_active = 1
+		 order by coalesce(r.last_message_at, r.created_at) desc
+		 limit ?`, limit)
 	if err != nil {
 		return nil, err
 	}

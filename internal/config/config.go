@@ -44,6 +44,10 @@ type Config struct {
 	SeedInviteCode string
 	SeedAdminUser  string
 	SeedAdminPass  string
+
+	// AdminUsers 是管理员用户名名单；启动时把他们标成 role=admin。
+	// 名单里的人必须已存在（通常由 SEED_ADMIN_USER 建）。
+	AdminUsers []string
 }
 
 // Load 读取环境变量；缺少关键项时返回错误（进程应拒绝启动）。
@@ -59,6 +63,7 @@ func Load() (*Config, error) {
 		SeedInviteCode: env("SEED_INVITE_CODE", "bsp6vhdg"),
 		SeedAdminUser:  env("SEED_ADMIN_USER", ""),
 		SeedAdminPass:  env("SEED_ADMIN_PASSWORD", ""),
+		AdminUsers:     splitCSV(env("ADMIN_USERS", "")),
 		WebRoot:        env("WEB_ROOT", ""),
 		ExportToken:    env("EXPORT_TOKEN", ""),
 	}
