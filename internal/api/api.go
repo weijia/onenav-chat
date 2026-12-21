@@ -59,6 +59,9 @@ func New(st *store.Store, cfg *config.Config) *API {
 	a.mux.HandleFunc("DELETE /api/v1/rooms/{roomId}/messages/{messageId}", a.requireAuth(a.handleDeleteMessage))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/lock", a.requireAuth(a.handleSetLock(true)))
 	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/unlock", a.requireAuth(a.handleSetLock(false)))
+	// 删除房间：默认下线（可恢复），?purge=1 物理删除（仅管理员）；restore 是恢复入口
+	a.mux.HandleFunc("DELETE /api/v1/rooms/{roomId}", a.requireAuth(a.handleDeleteRoom))
+	a.mux.HandleFunc("POST /api/v1/rooms/{roomId}/restore", a.requireAuth(a.handleRestoreRoom))
 	// 配了 WEB_ROOT 时，同一个进程同时托管前端页面（OneNav 构建产物）
 	if cfg.WebRoot != "" {
 		a.mux.Handle("/", a.handleStatic())

@@ -112,9 +112,14 @@ func seed(ctx context.Context, st *store.Store, cfg *config.Config) error {
 	}
 
 	// ADMIN_USERS 名单里的账号统一标成管理员（幂等，每次启动都对齐一次）
-	admins := cfg.AdminUsers
-	if cfg.SeedAdminUser != "" {
-		admins = append(admins, cfg.SeedAdminUser)
+	seen := map[string]bool{}
+	admins := make([]string, 0, len(cfg.AdminUsers)+1)
+	for _, name := range append(append([]string{}, cfg.AdminUsers...), cfg.SeedAdminUser) {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		admins = append(admins, name)
 	}
 	for _, name := range admins {
 		if err := st.SetUserRole(ctx, name, store.RoleAdmin); err != nil {

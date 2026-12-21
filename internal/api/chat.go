@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -173,7 +175,7 @@ func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims aut
 	limit := 50
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
-			limit = clamp(n, 1, 100)
+			limit = clamp(n, 1, 500)
 		}
 	}
 
@@ -189,9 +191,9 @@ func (a *API) handleListRooms(w http.ResponseWriter, r *http.Request, claims aut
 		return
 	}
 
-	// 管理员看全部房间，普通用户只看自己参与过的
+	// 管理员看全部房间（含已下线，方便恢复），普通用户只看自己参与过的
 	if a.isAdmin(r, claims) {
-		rooms, err := a.Store.ListAllRooms(r.Context(), limit)
+		rooms, err := a.Store.ListAllRooms(r.Context(), limit, true)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "查询房间失败")
 			return
@@ -378,6 +380,83 @@ func (a *API) handleDeleteMessage(w http.ResponseWriter, r *http.Request, claims
 		return
 	}
 	writeData(w, http.StatusOK, map[string]any{"ok": true, "messageId": messageID})
+}
+
+// ---------- 删除 / 恢复房间 ----------
+
+// canManageRoom 判断当前用户能否管理（删除/恢复）该房间：管理员，或房间创建者。
+func (a *API) canManageRoom(r *http.Request, claims auth.Claims, room store.Room) (store.User, bool) {
+	user, ok := a.currentUser(r, claims)
+	if !ok {
+		return store.User{}, false
+	}
+	if user.IsAdmin() {
+		return user, true
+	}
+	if room.CreatorID != "" && room.CreatorID == user.ID {
+		return user, true
+	}
+	return user, false
+}
+
+// handleDeleteRoom 删除房间。默认只下线（is_active=0，可恢复）；
+// 带 ?purge=1 时物理删除，且只有管理员能做（消息/参与者随外键级联清空，媒体目录一并删掉）。
+func (a *API) handleDeleteRoom(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	roomID := r.PathValue("roomId")
+	room, err := a.Store.FindRoom(r.Context(), roomID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "房间不存在")
+		return
+	}
+	user, ok := a.canManageRoom(r, claims, room)
+	if !ok {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_OWNER", "只有管理员或房间创建者能删除房间")
+		return
+	}
+	purge := false
+	if raw := r.URL.Query().Get("purge"); raw == "1" || strings.EqualFold(raw, "true") {
+		purge = true
+	}
+	if purge && !user.IsAdmin() {
+		writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "只有管理员能彻底删除房间")
+		return
+	}
+
+	messages, _ := a.Store.CountRoomMessages(r.Context(), roomID)
+	if err := a.Store.DeleteRoom(r.Context(), roomID, purge); err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "删除房间失败")
+		return
+	}
+	if purge && a.Cfg.MediaDir != "" {
+		// 媒体按房间分目录落盘，整目录删掉即可
+		_ = os.RemoveAll(filepath.Join(a.Cfg.MediaDir, roomID))
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"roomId":   roomID,
+		"purged":   purge,
+		"messages": messages,
+	})
+}
+
+// handleRestoreRoom 把下线的房间重新启用。
+func (a *API) handleRestoreRoom(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	roomID := r.PathValue("roomId")
+	room, err := a.Store.FindRoom(r.Context(), roomID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "房间不存在")
+		return
+	}
+	if _, ok := a.canManageRoom(r, claims, room); !ok {
+		writeErr(w, http.StatusForbidden, "NOT_ROOM_OWNER", "只有管理员或房间创建者能恢复房间")
+		return
+	}
+	if err := a.Store.RestoreRoom(r.Context(), roomID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "恢复房间失败")
+		return
+	}
+	room.IsActive = true
+	writeData(w, http.StatusOK, toRoomJSON(room))
 }
 
 // ---------- 锁房 ----------

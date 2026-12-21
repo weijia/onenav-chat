@@ -556,12 +556,16 @@ func (s *Store) ListRoomsForUser(ctx context.Context, userID string, limit int) 
 	return out, rows.Err()
 }
 
-// ListAllRooms 列出全部启用房间（管理员视角，不要求参与记录）。
-func (s *Store) ListAllRooms(ctx context.Context, limit int) ([]Room, error) {
+// ListAllRooms 列出全部房间（管理员视角，不要求参与记录）。
+// includeInactive 为真时把软删除（is_active=0）的房间也带出来，方便恢复。
+func (s *Store) ListAllRooms(ctx context.Context, limit int, includeInactive bool) ([]Room, error) {
+	where := "where r.is_active = 1"
+	if includeInactive {
+		where = ""
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`select r.id, r.name, r.invite_code, r.is_active, r.status, coalesce(r.creator_id,''), r.created_at, coalesce(r.last_message_at,'')
-		 from chat_rooms r
-		 where r.is_active = 1
+		 from chat_rooms r `+where+`
 		 order by coalesce(r.last_message_at, r.created_at) desc
 		 limit ?`, limit)
 	if err != nil {
@@ -585,6 +589,56 @@ func (s *Store) ListAllRooms(ctx context.Context, limit int) ([]Room, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// DeleteRoom 删除房间。
+// purge=false 只做下线（is_active=0），数据保留、可 RestoreRoom 恢复；
+// purge=true 物理删除房间行，messages / chat_participants 依外键级联清空。
+func (s *Store) DeleteRoom(ctx context.Context, roomID string, purge bool) error {
+	var (
+		res sql.Result
+		err error
+	)
+	if purge {
+		res, err = s.db.ExecContext(ctx, `delete from chat_rooms where id = ?`, roomID)
+	} else {
+		res, err = s.db.ExecContext(ctx, `update chat_rooms set is_active = 0 where id = ?`, roomID)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RestoreRoom 把下线的房间重新启用。
+func (s *Store) RestoreRoom(ctx context.Context, roomID string) error {
+	res, err := s.db.ExecContext(ctx, `update chat_rooms set is_active = 1 where id = ?`, roomID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// CountRoomMessages 返回房间里的消息条数（删除前做提示用）。
+func (s *Store) CountRoomMessages(ctx context.Context, roomID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`select count(*) from messages where chat_room_id = ? and deleted_at is null`, roomID).Scan(&n)
+	return n, err
 }
 
 // ---------- 参与者 ----------

@@ -167,3 +167,107 @@ func TestAdminCanLockAnyRoom(t *testing.T) {
 		t.Fatalf("admin 锁房应 200，实际 %d %s", status, raw)
 	}
 }
+
+// 管理员删除房间：默认下线（列表里标记 isActive=false），可恢复；?purge=1 才物理删除。
+func TestAdminDeleteAndRestoreRoom(t *testing.T) {
+	e := newTestEnv(t)
+	other := e.newRoom("待删房间", "delrm001")
+	ctx := context.Background()
+	token := e.newUser("rich3")
+	if err := e.st.SetUserRole(ctx, "rich3", store.RoleAdmin); err != nil {
+		t.Fatalf("set role: %v", err)
+	}
+
+	// 先发一条消息，确保彻底删除时级联清空
+	status, raw := e.postJSON("/api/v1/rooms/"+other.ID+"/messages", map[string]any{"content": "留个记录"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("准备消息失败 %d %s", status, raw)
+	}
+
+	// 软删除
+	status, _, raw = e.do(http.MethodDelete, "/api/v1/rooms/"+other.ID, nil, token, false)
+	if status != http.StatusOK {
+		t.Fatalf("软删除应 200，实际 %d %s", status, raw)
+	}
+	room, err := e.st.FindRoom(ctx, other.ID)
+	if err != nil {
+		t.Fatalf("软删除后房间应仍在库里: %v", err)
+	}
+	if room.IsActive {
+		t.Fatalf("软删除后 is_active 应为 false")
+	}
+
+	// 管理员列表仍能看到它，但标记为下线
+	status, _, raw = e.do(http.MethodGet, "/api/v1/rooms", nil, token, false)
+	if status != http.StatusOK {
+		t.Fatalf("list status %d body %s", status, raw)
+	}
+	var rooms []map[string]any
+	decodeEnvelope(t, raw, &rooms)
+	var found bool
+	for _, r := range rooms {
+		if r["id"] == other.ID {
+			found = true
+			if r["isActive"] != false {
+				t.Fatalf("下线房间在列表里应 isActive=false，实际 %v", r["isActive"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("管理员应仍能看到已下线房间")
+	}
+
+	// 恢复
+	status, raw = e.postJSON("/api/v1/rooms/"+other.ID+"/restore", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("恢复应 200，实际 %d %s", status, raw)
+	}
+	if room, err = e.st.FindRoom(ctx, other.ID); err != nil || !room.IsActive {
+		t.Fatalf("恢复后应 is_active=true: %v %+v", err, room)
+	}
+
+	// 彻底删除
+	status, _, raw = e.do(http.MethodDelete, "/api/v1/rooms/"+other.ID+"?purge=1", nil, token, false)
+	if status != http.StatusOK {
+		t.Fatalf("彻底删除应 200，实际 %d %s", status, raw)
+	}
+	if _, err := e.st.FindRoom(ctx, other.ID); err == nil {
+		t.Fatalf("彻底删除后房间不应存在")
+	}
+	if n, err := e.st.CountRoomMessages(ctx, other.ID); err != nil || n != 0 {
+		t.Fatalf("彻底删除后消息应清空，实际 n=%d err=%v", n, err)
+	}
+}
+
+// 普通用户既不能删别人的房间，也不能彻底删除。
+func TestNormalUserCannotDeleteRoom(t *testing.T) {
+	e := newTestEnv(t)
+	other := e.newRoom("别人的房间", "delrm002")
+	bob := e.newUser("bob2")
+
+	status, _, raw := e.do(http.MethodDelete, "/api/v1/rooms/"+other.ID, nil, bob, false)
+	if status != http.StatusForbidden || errCode(t, raw) != "NOT_ROOM_OWNER" {
+		t.Fatalf("bob 删房应 403 NOT_ROOM_OWNER，实际 %d %s", status, raw)
+	}
+
+	// 即使是创建者，也不能 purge
+	creator := e.newUser("carol")
+	room := store.Room{ID: store.NewID(), Name: "carol 的房间", InviteCode: "carol001", IsActive: true, Status: "active", CreatedAt: time.Now()}
+	user, err := e.st.FindUserByUsername(context.Background(), "carol")
+	if err != nil {
+		t.Fatalf("find carol: %v", err)
+	}
+	room.CreatorID = user.ID
+	if err := e.st.CreateRoom(context.Background(), room); err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	status, _, raw = e.do(http.MethodDelete, "/api/v1/rooms/"+room.ID+"?purge=1", nil, creator, false)
+	if status != http.StatusForbidden || errCode(t, raw) != "INSUFFICIENT_SCOPE" {
+		t.Fatalf("创建者 purge 应 403 INSUFFICIENT_SCOPE，实际 %d %s", status, raw)
+	}
+	// 但软删除可以
+	status, _, raw = e.do(http.MethodDelete, "/api/v1/rooms/"+room.ID, nil, creator, false)
+	if status != http.StatusOK {
+		t.Fatalf("创建者软删除自己房间应 200，实际 %d %s", status, raw)
+	}
+}
